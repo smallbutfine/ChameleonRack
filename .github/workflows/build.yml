@@ -1,0 +1,97 @@
+name: Build and Release Chameleon Console Rack
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: ChameleonConsoleRack-win64
+            cmake_flags: -A x64
+          - os: macos-latest
+            artifact_name: ChameleonConsoleRack-macos-universal
+            cmake_flags: -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"
+          - os: ubuntu-latest
+            artifact_name: ChameleonConsoleRack-linux-x64
+            cmake_flags: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libfreetype6-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxcursor-dev \
+            libxcomposite-dev \
+            libgl1-mesa-dev \
+            libcurl4-openssl-dev \
+            pkg-config
+
+      - name: Configure CMake
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=Release
+          ${{ matrix.cmake_flags }}
+
+      - name: Build VST3 and Standalone
+        run: cmake --build build --config Release --parallel
+
+      - name: Package build artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          find build/ChameleonConsoleRack_artefacts/Release -maxdepth 2 \
+            \( -name "*.vst3" -o -name "*.app" -o -name "*.exe" -o -name "*Standalone*" \) \
+            -exec cp -R {} dist/ \;
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Zip platform packages
+        run: |
+          mkdir -p release_zips
+          for dir in artifacts/*; do
+            name=$(basename "$dir")
+            (cd "$dir" && zip -r "../../release_zips/${name}-${GITHUB_REF_NAME}.zip" .)
+          done
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release_zips/*.zip
