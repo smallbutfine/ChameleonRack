@@ -92,5 +92,14 @@ Compiled binaries appear in `build/ChameleonConsoleRack_artefacts/Release/`
 
 ## License
 
-MIT License — built as a companion rack host for
-[smallbutfine/ChameleonConsole](https://github.com/smallbutfine/ChameleonConsole).
+**AGPL-3.0** — this project uses [JUCE 8](https://github.com/juce-framework/JUCE),
+which is licensed under the GNU Affero General Public License v3 (or a commercial
+license). To comply with JUCE's licensing terms, this rack host is released under
+the **GNU AGPL-3.0** (see [LICENSE](LICENSE)).
+
+Alternatively, if you hold a valid JUCE commercial license, you may use this code
+under the terms of that license instead.
+
+Built as a companion rack host for
+[smallbutfine/ChameleonConsole](https://github.com/smallbutfine/ChameleonConsole)
+(MIT).
