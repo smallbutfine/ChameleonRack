@@ -73,7 +73,7 @@ void ChameleonRackProcessor::loadRackStrips(int numStrips) {
     const uint32_t bs = static_cast<uint32_t>(getBlockSize() > 0 ? getBlockSize() : 512);
 
     for (int i = 0; i < numStrips; ++i) {
-        auto inst = std::make_unique<ClapStripInstance>(clapLib.getFactory(),
+        auto inst = std::make_shared<ClapStripInstance>(clapLib.getFactory(),
                                                         chameleonPluginId.toRawUTF8());
         if (inst->isValid()) {
             inst->prepareToPlay(sr, bs);
@@ -90,6 +90,8 @@ void ChameleonRackProcessor::setGlobalConsoleEra(int eraIndex) {
         strips[i]->setParameterByIndex(0, eraVal); // Declared param index 0 = Console (era)
         lastParamCache[i][0] = eraVal;
     }
+    // The strips must repaint with the new era artwork
+    guiPumpNeeded.store(true);
 }
 
 void ChameleonRackProcessor::setPairLinked(int pairIndex, bool linked) {
@@ -107,6 +109,7 @@ void ChameleonRackProcessor::setPairLinked(int pairIndex, bool linked) {
                 }
                 lastParamCache[static_cast<size_t>(leftIdx)] = vals;
                 lastParamCache[static_cast<size_t>(rightIdx)] = vals;
+                guiPumpNeeded.store(true); // repaint the partner strip
             }
         }
     }
@@ -124,31 +127,57 @@ void ChameleonRackProcessor::refreshParamCache() {
 }
 
 void ChameleonRackProcessor::syncLinkedPairs() {
-    const juce::ScopedTryLock sl(rackLock);
-    if (!sl.isLocked()) return;
-    const int numPairs = static_cast<int>(strips.size()) / 2;
+    // Snapshot the strips under the lock (microseconds), then work lock-free:
+    // the audio thread never holds rackLock during DSP processing, so this
+    // runs on every timer tick even under full audio load.
+    std::vector<std::shared_ptr<ClapStripInstance>> snapshot;
+    {
+        const juce::ScopedTryLock sl(rackLock);
+        if (!sl.isLocked()) return;
+        snapshot = strips;
+    }
+
+    const int numPairs = static_cast<int>(snapshot.size()) / 2;
     for (int pair = 0; pair < numPairs; ++pair) {
         if (!pairLinked[static_cast<size_t>(pair)]) continue;
         const size_t leftIdx = static_cast<size_t>(pair * 2);
         const size_t rightIdx = leftIdx + 1;
 
-        auto leftVals = strips[leftIdx]->getAllParameters();
-        auto rightVals = strips[rightIdx]->getAllParameters();
+        auto leftVals = snapshot[leftIdx]->getAllParameters();
+        auto rightVals = snapshot[rightIdx]->getAllParameters();
 
         for (size_t p = 0; p < ClapStripInstance::NumParams; ++p) {
             const bool leftChanged  = std::abs(leftVals[p]  - lastParamCache[leftIdx][p])  > 0.0001;
             const bool rightChanged = std::abs(rightVals[p] - lastParamCache[rightIdx][p]) > 0.0001;
 
             if (leftChanged) {
-                strips[rightIdx]->setParameterByIndex(static_cast<int>(p), leftVals[p]);
+                snapshot[rightIdx]->setParameterByIndex(static_cast<int>(p), leftVals[p]);
                 rightVals[p] = leftVals[p];
+                guiPumpNeeded.store(true);
             } else if (rightChanged) {
-                strips[leftIdx]->setParameterByIndex(static_cast<int>(p), rightVals[p]);
+                snapshot[leftIdx]->setParameterByIndex(static_cast<int>(p), rightVals[p]);
                 leftVals[p] = rightVals[p];
+                guiPumpNeeded.store(true);
             }
         }
         lastParamCache[leftIdx] = leftVals;
         lastParamCache[rightIdx] = rightVals;
+    }
+
+    // Deliver pending parameter events (era changes, linked-pair mirrors)
+    // and pump the GUI so the strips repaint with the new artwork. The
+    // per-strip processLock keeps this safe against the audio renderer;
+    // strips currently rendering are drained by the audio thread itself.
+    for (auto& strip : snapshot)
+        strip->flushParameters(true);
+
+    // Explicit repaint pump: era changes or mirrors may have been applied by
+    // the audio thread's flush (which cannot pump the GUI), leaving nothing
+    // pending here - pump every strip so the artwork catches up with the
+    // parameter values.
+    if (guiPumpNeeded.exchange(false)) {
+        for (auto& strip : snapshot)
+            strip->pumpGui();
     }
 }
 
@@ -179,23 +208,31 @@ bool ChameleonRackProcessor::isBusesLayoutSupported(const BusesLayout& layouts) 
 
 void ChameleonRackProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     juce::ScopedNoDenormals noDenormals;
-    const juce::ScopedTryLock sl(rackLock);
-    if (!sl.isLocked()) return;
+
+    // Snapshot the strip pointers under the lock (microseconds) and release
+    // it immediately: the lock is never held during DSP processing, so the
+    // UI thread (link sync, era switching) is never starved by audio load.
+    std::vector<std::shared_ptr<ClapStripInstance>> snapshot;
+    {
+        const juce::ScopedTryLock sl(rackLock);
+        if (!sl.isLocked()) return;
+        snapshot = strips;
+    }
 
     const uint32_t numSamples = static_cast<uint32_t>(buffer.getNumSamples());
-    const int count = juce::jmin(buffer.getNumChannels(), static_cast<int>(strips.size()));
+    const int count = juce::jmin(buffer.getNumChannels(), static_cast<int>(snapshot.size()));
 
     // Check if any channel is soloed
     bool anySolo = false;
     for (int ch = 0; ch < count; ++ch) {
-        if (strips[static_cast<size_t>(ch)]->soloed.load(std::memory_order_relaxed)) {
+        if (snapshot[static_cast<size_t>(ch)]->soloed.load(std::memory_order_relaxed)) {
             anySolo = true;
             break;
         }
     }
 
     for (int ch = 0; ch < count; ++ch) {
-        auto* strip = strips[static_cast<size_t>(ch)].get();
+        auto* strip = snapshot[static_cast<size_t>(ch)].get();
         float* channelPtr = buffer.getWritePointer(ch);
         const bool isBypassed = strip->bypassed.load(std::memory_order_relaxed);
         const bool isMuted    = strip->muted.load(std::memory_order_relaxed);
@@ -211,6 +248,11 @@ void ChameleonRackProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
             juce::FloatVectorOperations::clear(channelPtr, static_cast<int>(numSamples));
         }
     }
+
+    // Strips that receive no audio channel never enter processMono(), so
+    // flush their pending parameter events (e.g. Console era changes) here.
+    for (size_t i = static_cast<size_t>(count); i < snapshot.size(); ++i)
+        snapshot[i]->flushParameters(false);
 }
 
 void ChameleonRackProcessor::getStateInformation(juce::MemoryBlock& destData) {

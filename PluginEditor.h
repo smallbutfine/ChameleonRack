@@ -6,13 +6,20 @@
 // ======================================================================
 class StripHeaderBar : public juce::Component {
 public:
-    StripHeaderBar(int channelIndex, ClapStripInstance& stripInst)
+    StripHeaderBar(int channelIndex, ClapStripInstance& stripInst, int stripWidth)
         : chIndex(channelIndex), strip(stripInst)
     {
+        // Scale the header layout with the strip width so B/M/S still fit
+        // when the columns are scaled down on high-DPI displays
+        const double f = stripWidth / 90.0;
+        lblW = juce::jlimit(12, 20, juce::roundToInt(20.0 * f));
+        btnW = juce::jlimit(14, 21, juce::roundToInt(21.0 * f));
+
         addAndMakeVisible(chLabel);
         chLabel.setText(juce::String(chIndex + 1), juce::dontSendNotification);
         chLabel.setJustificationType(juce::Justification::centredLeft);
-        chLabel.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+        chLabel.setFont(juce::FontOptions(
+            juce::jlimit(9.0f, 12.0f, 12.0f * static_cast<float>(f)), juce::Font::bold));
         setupToggle(bypassBtn, "B", juce::Colours::dodgerblue, strip.bypassed);
         setupToggle(muteBtn,   "M", juce::Colours::crimson,    strip.muted);
         setupToggle(soloBtn,   "S", juce::Colours::gold,       strip.soloed);
@@ -26,14 +33,14 @@ public:
 
     void resized() override {
         auto r = getLocalBounds().reduced(2);
-        chLabel.setBounds(r.removeFromLeft(20));
-        const int btnW = 21;
+        chLabel.setBounds(r.removeFromLeft(lblW));
         bypassBtn.setBounds(r.removeFromLeft(btnW).reduced(1, 0));
         muteBtn.setBounds(r.removeFromLeft(btnW).reduced(1, 0));
         soloBtn.setBounds(r.removeFromLeft(btnW).reduced(1, 0));
     }
 
 private:
+    int lblW = 20, btnW = 21;
     void setupToggle(juce::TextButton& btn, const juce::String& text,
                      juce::Colour activeCol, std::atomic<bool>& targetFlag)
     {
@@ -60,14 +67,20 @@ private:
 class ChameleonRackEditor : public juce::AudioProcessorEditor,
                             private juce::Timer {
 public:
-    static constexpr int StripWidth = 90;
-    static constexpr int StripHeight = 852;
     static constexpr int StripHeaderHeight = 24;
     static constexpr int TopBarHeight = 36;
 
     explicit ChameleonRackEditor(ChameleonRackProcessor& p)
         : AudioProcessorEditor(&p), processor(p)
     {
+        // The ChameleonConsole strip artwork is a fixed 90x852 (physical px)
+        // native window. Size the strip columns so they are exactly that in
+        // physical pixels on high-DPI displays; otherwise the native strip
+        // windows no longer line up with the JUCE-drawn rack layout.
+        const double scale = juce::Desktop::getInstance().getDisplays()
+                                 .getPrimaryDisplay()->scale;
+        stripW = juce::jmax(40, juce::roundToInt(90.0  / scale));
+        stripH = juce::jmax(100, juce::roundToInt(852.0 / scale));
         // Top master bar: strip count + global era switcher ("lasso")
         addAndMakeVisible(stripCountLabel);
         stripCountLabel.setText("Strips:", juce::dontSendNotification);
@@ -153,6 +166,22 @@ public:
         viewport.setBounds(area);
     }
 
+    // Once the editor is on the desktop, verify the strip columns against the
+    // peer's REAL pixel scale (the primary display guess may be wrong on
+    // multi-monitor setups) and rebuild the desk if the sizes differ.
+    void parentHierarchyChanged() override {
+        if (auto* peer = getPeer()) {
+            const double s = getPeerPixelScale(peer);
+            const int w = juce::jmax(40, juce::roundToInt(90.0  / s));
+            const int h = juce::jmax(100, juce::roundToInt(852.0 / s));
+            if (w != stripW || h != stripH) {
+                stripW = w;
+                stripH = h;
+                rebuildConsoleDesk();
+            }
+        }
+    }
+
 private:
     void setupBankButton(juce::TextButton& btn, const juce::String& label, int startStripIndex) {
         addAndMakeVisible(btn);
@@ -162,7 +191,7 @@ private:
         btn.setColour(juce::TextButton::buttonOnColourId, juce::Colours::limegreen);
         btn.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
         btn.onClick = [this, startStripIndex] {
-            viewport.setViewPosition(startStripIndex * StripWidth, 0);
+            viewport.setViewPosition(startStripIndex * stripW, 0);
         };
     }
 
@@ -171,7 +200,7 @@ private:
         // Keep the active bank button in sync with the current scroll position
         if (processor.getNumLoadedStrips() > 16) {
             const int viewX = viewport.getViewPositionX();
-            const bool isSecondBank = viewX >= (8 * StripWidth);
+            const bool isSecondBank = viewX >= (8 * stripW);
             bank1Btn.setToggleState(!isSecondBank, juce::dontSendNotification);
             bank2Btn.setToggleState(isSecondBank, juce::dontSendNotification);
         }
@@ -185,18 +214,18 @@ private:
         const int count = processor.getNumLoadedStrips();
         for (int i = 0; i < count; ++i) {
             if (auto* strip = processor.getStrip(i)) {
-                const int xPos = i * StripWidth;
+                const int xPos = i * stripW;
 
                 // Channel header (channel number + B / M / S)
-                auto hdr = std::make_unique<StripHeaderBar>(i, *strip);
+                auto hdr = std::make_unique<StripHeaderBar>(i, *strip, stripW);
                 deskContainer.addAndMakeVisible(hdr.get());
-                hdr->setBounds(xPos, 0, StripWidth, StripHeaderHeight);
+                hdr->setBounds(xPos, 0, stripW, StripHeaderHeight);
                 stripHeaders.push_back(std::move(hdr));
 
                 // Native CLAP channel strip below
-                auto view = std::make_unique<ClapStripViewComponent>(*strip);
+                auto view = std::make_unique<ClapStripViewComponent>(*strip, stripW, stripH);
                 deskContainer.addAndMakeVisible(view.get());
-                view->setBounds(xPos, StripHeaderHeight, StripWidth, StripHeight);
+                view->setBounds(xPos, StripHeaderHeight, stripW, stripH);
                 stripViews.push_back(std::move(view));
             }
         }
@@ -213,7 +242,7 @@ private:
                 processor.setPairLinked(pair, btn->getToggleState());
             };
             deskContainer.addAndMakeVisible(lnk.get());
-            const int boundaryX = (pair * 2 + 1) * StripWidth;
+            const int boundaryX = (pair * 2 + 1) * stripW;
             lnk->setBounds(boundaryX - 15, 2, 30, StripHeaderHeight - 4);
             lnk->toFront(false);
             linkButtons.push_back(std::move(lnk));
@@ -225,8 +254,8 @@ private:
         bank2Btn.setVisible(showBanks);
         bank1Btn.setToggleState(true, juce::dontSendNotification);
 
-        const int totalDeskWidth = juce::jmax(580, count * StripWidth);
-        const int totalDeskHeight = StripHeaderHeight + StripHeight;
+        const int totalDeskWidth = juce::jmax(580, count * stripW);
+        const int totalDeskHeight = StripHeaderHeight + stripH;
         deskContainer.setSize(totalDeskWidth, totalDeskHeight);
 
         // Keep the window fully on the screen; scroll the desk vertically
@@ -250,6 +279,7 @@ private:
     }
 
     ChameleonRackProcessor& processor;
+    int stripW = 90, stripH = 852; // logical strip size (= 90x852 physical px)
     juce::Label stripCountLabel, eraLabel, bankLabel;
     juce::ComboBox stripCountBox, globalEraBox;
     juce::TextButton bank1Btn, bank2Btn;

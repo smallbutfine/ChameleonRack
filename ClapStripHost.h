@@ -24,6 +24,12 @@ private:
 };
 
 // ======================================================================
+// Empirical physical-pixels-per-logical-pixel of a peer's native window,
+// derived by comparing the native window's client rect with the peer
+// component's logical size. Reliable on any display scale configuration.
+double getPeerPixelScale(juce::ComponentPeer* peer);
+
+// ======================================================================
 // Wraps one native .clap plugin instance: audio processing (mono per
 // channel strip), parameter get/set (for stereo-link polling), CLAP
 // state save/load and native GUI embedding.
@@ -49,6 +55,16 @@ public:
     double getParameterByIndex(int paramIndex) const;
     std::array<double, NumParams> getAllParameters() const;
     int getNumDeclaredParams() const { return static_cast<int>(paramIds.size()); }
+    // Deliver pending parameter events (e.g. Console era) immediately via a
+    // 0-frame process() call. Safe: the plugin's DSP early-exits on null
+    // ports. With pumpGui=true it then calls plugin->on_main_thread() so the
+    // strip repaints with the new era artwork (call from the message thread).
+    void flushParameters(bool pumpGui);
+    // Ask the strip to repaint itself (plugin->on_main_thread -> InvalidateRect).
+    // Main thread only. Needed because events may already have been applied
+    // by the audio thread (which cannot pump the GUI) - without an explicit
+    // pump the artwork would stay stale even though the value has changed.
+    void pumpGui();
     juce::MemoryBlock getState() const;
     void setState(const void* data, size_t size);
 
@@ -74,10 +90,18 @@ public:
     // ChameleonConsole GUI uses to pump repaints (knob drags, VU).
     void requestHostCallback() { triggerAsyncUpdate(); }
 
+    // Serializes every plugin->process() call (audio rendering, event
+    // flushing, state save/load) per strip. Try-locks only, so a saturated
+    // audio thread can never stall the message thread.
+    juce::CriticalSection processLock;
+
 private:
     void handleAsyncUpdate() override {
         if (plugin) plugin->on_main_thread(plugin);
     }
+
+    // Requires processLock to be held by the caller
+    void processAudio(float* channelData, uint32_t numFrames);
 
     const clap_plugin_t* plugin = nullptr;
     const clap_plugin_params_t* extParams = nullptr;
@@ -93,7 +117,7 @@ private:
 class ClapStripViewComponent : public juce::Component,
                                 private juce::ComponentMovementWatcher {
 public:
-    explicit ClapStripViewComponent(ClapStripInstance& stripInstance);
+    ClapStripViewComponent(ClapStripInstance& stripInstance, int width, int height);
     ~ClapStripViewComponent() override;
 
     void parentHierarchyChanged() override;

@@ -44,10 +44,16 @@ public:
 private:
     ClapSharedLibrary clapLib;
     juce::String chameleonPluginId;
-    std::vector<std::unique_ptr<ClapStripInstance>> strips;
+    // shared_ptr so the audio thread can take a snapshot under the lock and
+    // keep the instances alive while rendering (the lock is never held during
+    // DSP processing, so the UI thread is never starved by the audio thread)
+    std::vector<std::shared_ptr<ClapStripInstance>> strips;
     std::array<bool, MaxStrips / 2> pairLinked {};
     std::array<std::array<double, ClapStripInstance::NumParams>, MaxStrips> lastParamCache {};
     juce::CriticalSection rackLock;
+    // Set when the GUI of all strips must repaint (era switch, link mirror
+    // applied by the audio thread's flush); consumed by syncLinkedPairs()
+    std::atomic<bool> guiPumpNeeded { false };
 
     void locateAndLoadClapBinary();
     void refreshParamCache();

@@ -148,6 +148,13 @@ void ClapStripInstance::releaseResources() {
 
 void ClapStripInstance::processMono(float* channelData, uint32_t numFrames) {
     if (!plugin || !isActivated) return;
+    const juce::ScopedTryLock pl(processLock);
+    if (!pl.isLocked()) return; // flush or state I/O in progress; retry next block
+    processAudio(channelData, numFrames);
+}
+
+void ClapStripInstance::processAudio(float* channelData, uint32_t numFrames) {
+    if (!plugin || !isActivated) return;
 
     SingleParamEventList inEvents;
     inEvents.list.ctx = &inEvents;
@@ -233,9 +240,30 @@ std::array<double, ClapStripInstance::NumParams> ClapStripInstance::getAllParame
     return vals;
 }
 
+void ClapStripInstance::pumpGui() {
+    if (plugin) plugin->on_main_thread(plugin);
+}
+
+void ClapStripInstance::flushParameters(bool pumpGui) {
+    if (!plugin || !isActivated) return;
+    const juce::ScopedTryLock pl(processLock);
+    if (!pl.isLocked()) return; // audio thread is processing this strip; it drains the events itself
+    bool hasPending = false;
+    {
+        const juce::ScopedTryLock sl(paramLock);
+        hasPending = sl.isLocked() && !pendingParamEvents.empty();
+    }
+    if (!hasPending) return;
+    // 0-frame process: events are applied, the DSP early-exits on null ports
+    processAudio(nullptr, 0);
+    if (pumpGui)
+        plugin->on_main_thread(plugin); // InvalidateRect -> repaint with new artwork
+}
+
 juce::MemoryBlock ClapStripInstance::getState() const {
     juce::MemoryBlock mb;
     if (!plugin || !extState) return mb;
+    const juce::ScopedLock pl(processLock); // wait for any in-flight audio block
     juce::MemoryOutputStream mos(mb, false);
     clap_ostream_t stream { &mos, streamWrite };
     extState->save(plugin, &stream);
@@ -244,6 +272,7 @@ juce::MemoryBlock ClapStripInstance::getState() const {
 
 void ClapStripInstance::setState(const void* data, size_t size) {
     if (!plugin || !extState || !data || size == 0) return;
+    const juce::ScopedLock pl(processLock); // wait for any in-flight audio block
     juce::MemoryInputStream mis(data, size, false);
     clap_istream_t stream { &mis, streamRead };
     extState->load(plugin, &stream);
@@ -303,12 +332,33 @@ void ClapStripInstance::setGuiSize(uint32_t width, uint32_t height) {
 }
 
 // ======================================================================
+// Empirical peer pixel scale
+// ======================================================================
+double getPeerPixelScale(juce::ComponentPeer* peer) {
+    if (peer == nullptr) return 1.0;
+#if JUCE_WINDOWS
+    const auto logical = peer->getComponent().getLocalBounds();
+    RECT rc{};
+    if (logical.isEmpty()
+        || !GetClientRect(static_cast<HWND>(peer->getNativeHandle()), &rc)
+        || rc.right == 0 || rc.bottom == 0)
+        return 1.0;
+    const double sx = rc.right  / static_cast<double>(logical.getWidth());
+    const double sy = rc.bottom / static_cast<double>(logical.getHeight());
+    return (sx + sy) * 0.5;
+#else
+    return 1.0;
+#endif
+}
+
+// ======================================================================
 // ClapStripViewComponent: native sub-view wrapper (Win32 / Cocoa / X11)
 // ======================================================================
-ClapStripViewComponent::ClapStripViewComponent(ClapStripInstance& stripInstance)
+ClapStripViewComponent::ClapStripViewComponent(ClapStripInstance& stripInstance,
+                                                int width, int height)
     : juce::ComponentMovementWatcher(this), strip(stripInstance)
 {
-    setSize(90, 852);
+    setSize(width, height);
     setOpaque(true);
 }
 
@@ -329,28 +379,33 @@ void ClapStripViewComponent::attachNativeView() {
     void* parentHandle = peer->getNativeHandle();
     if (!parentHandle) return;
 
+    // Native windows are placed in physical pixels. Convert the strip's
+    // logical size using the peer's real pixel scale.
+    const double scale = getPeerPixelScale(peer);
+    const int physW = juce::roundToInt(getWidth()  * scale);
+    const int physH = juce::roundToInt(getHeight() * scale);
+
 #if JUCE_WINDOWS
     HWND parentHwnd = static_cast<HWND>(parentHandle);
     HWND childHwnd = CreateWindowExW(
         0, L"STATIC", L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        0, 0, 90, 852,
+        0, 0, physW, physH,
         parentHwnd, nullptr, GetModuleHandle(nullptr), nullptr);
     if (childHwnd && strip.createGui(childHwnd)) {
         childNativeView = childHwnd;
         attached = true;
-        // ChameleonConsole creates its strip window as a WS_POPUP and only
-        // reparents it via SetParent. Convert it into a real WS_CHILD so it
-        // is clipped to the strip container and paints reliably (the same
-        // technique VST2 hosts use when embedding plugin editors).
+        // ChameleonConsole creates its strip window as a WS_POPUP and merely
+        // SetParent()s it, which keeps its old screen-space coordinates.
+        // Convert it into a real WS_CHILD and force it to fill the strip
+        // container exactly, so painting and hit-testing line up.
         if (HWND pluginWin = GetWindow(childHwnd, GW_CHILD)) {
             const LONG_PTR style = GetWindowLongPtrW(pluginWin, GWL_STYLE);
             SetWindowLongPtrW(pluginWin, GWL_STYLE,
                 ((style & ~static_cast<LONG_PTR>(WS_POPUP | WS_CLIPSIBLINGS))
                  | WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN));
-            SetWindowPos(pluginWin, nullptr, 0, 0, 0, 0,
-                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE
-                         | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(pluginWin, nullptr, 0, 0, physW, physH,
+                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         updateNativeBounds();
     } else if (childHwnd) {
@@ -358,7 +413,7 @@ void ClapStripViewComponent::attachNativeView() {
     }
 #elif JUCE_MAC
     NSView* parentView = (__bridge NSView*)parentHandle;
-    NSView* subView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 90, 852)];
+    NSView* subView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, physW, physH)];
     [subView setWantsLayer:YES];
     [parentView addSubview:subView];
     if (strip.createGui((__bridge void*)subView)) {
@@ -373,7 +428,7 @@ void ClapStripViewComponent::attachNativeView() {
     if (!display) return;
     Window parentWin = reinterpret_cast<Window>(parentHandle);
     Window childWin = XCreateSimpleWindow(
-        display, parentWin, 0, 0, 90, 852, 0, 0, 0);
+        display, parentWin, 0, 0, physW, physH, 0, 0, 0);
     XMapWindow(display, childWin);
     XFlush(display);
     XCloseDisplay(display);
@@ -390,40 +445,55 @@ void ClapStripViewComponent::updateNativeBounds() {
     auto* peer = getPeer();
     if (!peer) return;
 
-    // Position relative to the top-level plugin/app window
+    // Position of the strip's top-left, relative to the top-level window (logical px)
     auto posInPeer = peer->getComponent().getLocalPoint(this, juce::Point<int>(0, 0));
 
-    // Clip to parent Viewport bounds so scrolled-out strips do not overlap the header bar
-    int visibleX = posInPeer.x;
-    int visibleY = posInPeer.y;
-    int visibleW = getWidth();
-    int visibleH = getHeight();
+    // Clip to the parent Viewport so strips can never paint over the top
+    // bar / scrollbars or steal mouse clicks outside the desk area
+    juce::Rectangle<int> visible(posInPeer.x, posInPeer.y, getWidth(), getHeight());
+    bool clippedEmpty = false;
     if (auto* viewport = findParentComponentOfClass<juce::Viewport>()) {
         auto vpBoundsInPeer = peer->getComponent().getLocalArea(viewport, viewport->getLocalBounds());
-        auto clipped = juce::Rectangle<int>(visibleX, visibleY, visibleW, visibleH)
-                           .getIntersection(vpBoundsInPeer);
-        if (clipped.isEmpty()) {
-            strip.setGuiVisible(false);
+        visible = visible.getIntersection(vpBoundsInPeer);
+        clippedEmpty = visible.isEmpty();
+    }
+
+    if (clippedEmpty) {
+        strip.setGuiVisible(false);
 #if JUCE_WINDOWS
-            ShowWindow(static_cast<HWND>(childNativeView), SW_HIDE);
+        ShowWindow(static_cast<HWND>(childNativeView), SW_HIDE);
 #elif JUCE_MAC
-            [(__bridge NSView*)childNativeView setHidden:YES];
+        [(__bridge NSView*)childNativeView setHidden:YES];
 #elif JUCE_LINUX
-            if (Display* display = XOpenDisplay(nullptr)) {
-                XUnmapWindow(display, reinterpret_cast<Window>(childNativeView));
-                XFlush(display);
-                XCloseDisplay(display);
-            }
-#endif
-            return;
+        if (Display* display = XOpenDisplay(nullptr)) {
+            XUnmapWindow(display, reinterpret_cast<Window>(childNativeView));
+            XFlush(display);
+            XCloseDisplay(display);
         }
+#endif
+        return;
     }
 
     strip.setGuiVisible(isShowing());
 #if JUCE_WINDOWS
+    const double scale = getPeerPixelScale(peer);
+    const int physW = juce::roundToInt(getWidth()  * scale);
+    const int physH = juce::roundToInt(getHeight() * scale);
+    const int winX  = juce::roundToInt(posInPeer.x * scale);
+    const int winY  = juce::roundToInt(posInPeer.y * scale);
+
     HWND hwnd = static_cast<HWND>(childNativeView);
+    // Clip region (window-local, physical px) = visible area of the strip
+    const int visX = juce::roundToInt(visible.getX() * scale);
+    const int visY = juce::roundToInt(visible.getY() * scale);
+    const int visW = juce::roundToInt(visible.getWidth()  * scale);
+    const int visH = juce::roundToInt(visible.getHeight() * scale);
+    if (HRGN rgn = CreateRectRgn(visX - winX, visY - winY,
+                                 visX - winX + visW, visY - winY + visH))
+        SetWindowRgn(hwnd, rgn, TRUE); // system takes ownership of the region
+
     ShowWindow(hwnd, isShowing() ? SW_SHOW : SW_HIDE);
-    SetWindowPos(hwnd, nullptr, posInPeer.x, posInPeer.y, 90, 852,
+    SetWindowPos(hwnd, nullptr, winX, winY, physW, physH,
                  SWP_NOZORDER | SWP_NOACTIVATE);
 #elif JUCE_MAC
     NSView* subView = (__bridge NSView*)childNativeView;
@@ -433,15 +503,16 @@ void ClapStripViewComponent::updateNativeBounds() {
         // Flip Y if parent NSView uses bottom-left Cocoa coordinates
         CGFloat yCoord = [parentView isFlipped]
             ? posInPeer.y
-            : ([parentView bounds].size.height - posInPeer.y - 852);
-        [subView setFrame:NSMakeRect(posInPeer.x, yCoord, 90, 852)];
+            : ([parentView bounds].size.height - posInPeer.y - getHeight());
+        [subView setFrame:NSMakeRect(posInPeer.x, yCoord, getWidth(), getHeight())];
     }
 #elif JUCE_LINUX
     if (Display* display = XOpenDisplay(nullptr)) {
         Window childWin = reinterpret_cast<Window>(childNativeView);
         if (isShowing()) {
             XMapWindow(display, childWin);
-            XMoveResizeWindow(display, childWin, posInPeer.x, posInPeer.y, 90, 852);
+            XMoveResizeWindow(display, childWin, posInPeer.x, posInPeer.y,
+                              getWidth(), getHeight());
         } else {
             XUnmapWindow(display, childWin);
         }
