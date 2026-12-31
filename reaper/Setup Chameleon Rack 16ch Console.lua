@@ -29,6 +29,13 @@
 
 local NCH = 16 -- console width (keep in sync with the bus channel count)
 
+-- Console live setup: assign hardware inputs and arm the channels so the
+-- desk is "live" like a real console (set to false if you record from
+-- existing items or use a different input patch)
+local ASSIGN_INPUTS = true  -- IN i  <-  mono hardware input i
+local ARM_TRACKS     = true -- record-arm all IN tracks
+local INPUT_MONITOR  = true -- record monitoring "normal" (hear through the console)
+
 -- Names REAPER may list the plugin under (first match wins)
 local FX_NAME_CANDIDATES = {
   "VST3: Chameleon Console Rack (smallbutfine)",
@@ -72,6 +79,16 @@ local ins = {}
 for i = 1, NCH do
   local tr = newTrack(first + i - 1, string.format("IN %02d", i))
   reaper.SetMediaTrackInfo_Value(tr, "B_MAINSEND", 0) -- raw signal only goes to the rack
+  if ASSIGN_INPUTS then
+    -- I_RECINPUT: low 10 bits = 0-based start channel, no flag = mono
+    reaper.SetMediaTrackInfo_Value(tr, "I_RECINPUT", i - 1)
+  end
+  if ARM_TRACKS then
+    reaper.SetMediaTrackInfo_Value(tr, "I_RECARM", 1)
+  end
+  if INPUT_MONITOR then
+    reaper.SetMediaTrackInfo_Value(tr, "I_RECMON", 1) -- 1 = normal monitoring
+  end
   ins[i] = tr
 end
 

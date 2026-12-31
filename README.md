@@ -69,6 +69,42 @@ plugin instance, route your tracks into a multi-channel bus:
 2. Use **Audio Receivers** or multi-out routing to feed individual tracks into the
    rack's channels.
 
+## REAPER: 16-Channel Console Template
+
+The repo ships a ReaScript that wires up the rack as a real 16-channel console
+in a REAPER project: `reaper/Setup Chameleon Rack 16ch Console.lua`.
+
+```
+IN 01 ─ mono ch 1 ─┐
+IN 02 ─ mono ch 2 ─┤
+   ...             ├─► CHAMELEON RACK (16 discrete channels, VST3)
+IN 16 ─ mono ch 16─┘        strip 1..16 process 1:1
+                            │  post-FX, 8 stereo-pair sends
+                            ▼
+                        2BUS SUM ──► Master
+```
+
+Each `IN` track feeds exactly one console strip (0 dB mono send), its raw
+signal stays off the master, and the processed 16 channels are summed back to
+stereo on the `2BUS SUM` track. By default the script also assigns hardware
+record inputs 1–16 to the `IN` tracks, arms them and enables input monitoring,
+so the desk is live — all of that can be switched off with flags at the top of
+the script.
+
+### Setup
+
+1. Install `Chameleon Console Rack.vst3` (e.g. into
+   `%LOCALAPPDATA%\Programs\Common\VST3`) and restart REAPER once so it is
+   scanned.
+2. Open a **new, empty project**.
+3. **Actions → Show action list → New action… → Load ReaScript** → load
+   `Setup Chameleon Rack 16ch Console.lua` → run it.
+4. Open the FX on the `CHAMELEON RACK` track — all 16 strips appear.
+5. **Save** the project as your console template (e.g. `Console-16.rpp`).
+
+The console width can be changed via `NCH` at the top of the script (up to
+32 strips); sends, bus channels and summing pairs scale automatically.
+
 ## Building from Source
 
 ### Requirements
