@@ -105,6 +105,30 @@ the script.
 The console width can be changed via `NCH` at the top of the script (up to
 32 strips); sends, bus channels and summing pairs scale automatically.
 
+### Insert Console Variant
+
+`reaper/Setup Chameleon Rack 16ch Insert Console.lua` builds the inline-insert
+topology instead: every track keeps its own fader/pan as the mixer, and the
+strip is inserted directly into each track's signal flow via the shared rack.
+
+```
+IN i  raw ch 1 ── pre-receive send ──►  CHAMELEON INSERT RACK (VST3), strip i
+                                            │  post-FX mono return
+IN i  ch 2    ◄─────────────────────────────┘
+  └─ ch 2 → track FX / fader / pan → Master   (parent send limited to ch 2)
+```
+
+* The send to the rack uses `I_SENDMODE=8` ("pre-receive"), so it taps only
+  the track's own items/live input — no feedback loop
+* The track's parent send is limited to channel 2
+  (`C_MAINSEND_OFFS=1` / `C_MAINSEND_NCH=1`), so the raw signal never
+  doubles the processed return on the master
+* Result: each `IN` track is a real console channel —
+  input → strip insert → channel fader → mix bus
+
+Keep the material on the `IN` tracks mono (mono record input / mono items);
+for stereo material use the mix-console script above.
+
 ## Building from Source
 
 ### Requirements
